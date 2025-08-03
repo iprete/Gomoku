@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Gomoku Screenshot Recorder</title>
+<style>
+  :root { --bg:#0b0d10; --fg:#eaeef2; --muted:#8a93a6; --accent:#6aa6ff; --panel:#141922; }
+  body{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,Segoe UI,Roboto,Apple SD Gothic Neo,Malgun Gothic,sans-serif}
+  header{padding:14px 16px;border-bottom:1px solid #1e2530;background:var(--panel);display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  header .right{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap}
+  main{display:grid;grid-template-columns:360px 1fr;gap:16px;padding:16px}
+  @media (max-width: 980px){ main{grid-template-columns:1fr} }
+  .card{background:var(--panel);border:1px solid #1e2530;border-radius:12px;padding:12px}
+  .card h3{margin:6px 0 8px 0;font-size:14px;color:var(--muted);letter-spacing:.2px}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  input[type="file"]{display:block}
+  select, input[type="text"], input[type="number"]{
+    background:#0e131b;border:1px solid #283244;border-radius:8px;color:var(--fg);padding:8px 10px
+  }
+  button{
+    background:var(--accent);border:none;color:#fff;border-radius:10px;padding:10px 12px;cursor:pointer;font-weight:600
+  }
+  button.ghost{background:#22314a;color:#cfe0ff}
+  button.warn{background:#ff6a6a}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  textarea{width:100%;min-height:110px;background:#0e131b;border:1px solid #283244;border-radius:8px;color:var(--fg);padding:10px;resize:vertical}
+  .hint{font-size:12px;color:var(--muted)}
+  canvas{width:100%;height:auto;background:#0b0f15;border-radius:12px;border:1px solid #1e2530;display:block}
+  .pill{padding:4px 8px;border-radius:999px;background:#1a2333;color:#b7c6e6;font-size:12px}
+  .switch{display:inline-flex;gap:6px;align-items:center}
+  .coord{font-variant-numeric:tabular-nums}
+</style>
+</head>
+<body>
+<header>
+  <strong>🖼️ Gomoku Screenshot Recorder</strong>
+  <span class="pill">스크린샷 → 좌표 문자열</span>
+  <div class="right">
+    <button id="btnSavePreset" class="ghost" title="보드 위치/설정 저장">프리셋 저장</button>
+    <button id="btnLoadPreset" class="ghost" title="저장된 프리셋 불러오기">프리셋 불러오기</button>
+    <button id="btnExportPNG" class="ghost" title="오버레이 포함 PNG 저장">PNG 내보내기</button>
+    <a id="dl" download="overlay.png" style="display:none"></a>
+  </div>
+</header>
+
+<main>
+  <section class="card" style="display:flex;flex-direction:column;gap:12px">
+    <h3>1) 스크린샷 업로드</h3>
+    <input id="file" type="file" accept="image/*" />
+    <div class="hint">오목판이 보이도록 전체 스크린샷을 올리세요.</div>
+
+    <h3>2) 보드 영역 보정</h3>
+    <div class="row">
+      <label>보드 크기
+        <select id="boardSize">
+          <option value="15" selected>15 x 15</option>
+          <option value="19">19 x 19</option>
+        </select>
+      </label>
+      <div class="switch">
+        <input type="checkbox" id="originBottom" />
+        <label for="originBottom">원점 아래(행 번호가 아래→위)</label>
+      </div>
+    </div>
+    <div class="row">
+      <button id="btnFit" class="ghost">보드 자동 맞춤(대략)</button>
+      <span class="hint">캔버스에서 <b>파란 모서리 점</b>을 드래그해 정확히 테두리에 맞추세요.</span>
+    </div>
+
+    <h3>3) 기록/내보내기</h3>
+    <div class="row">
+      <label>구분자
+        <select id="sep">
+          <option value="">없음</option>
+          <option value=" " selected>공백</option>
+          <option value=",">콤마</option>
+          <option value="\n">줄바꿈</option>
+        </select>
+      </label>
+      <label>대소문자
+        <select id="caseSel">
+          <option value="lower" selected>a1</option>
+          <option value="upper">A1</option>
+        </select>
+      </label>
+      <button id="btnCopy">복사</button>
+      <button id="btnUndo" class="ghost">되돌리기</button>
+      <button id="btnClear" class="warn">초기화</button>
+    </div>
+    <textarea id="out" spellcheck="false" placeholder="여기에 h8h7i9... 가 누적됩니다"></textarea>
+    <div class="hint">캔버스의 보드 칸을 클릭하면 좌표가 누적됩니다.</div>
+  </section>
+
+  <section class="card">
+    <h3>미리보기 / 보정 캔버스</h3>
+    <div class="hint">• 파란 점(모서리) 드래그 • 테두리 내부 클릭 = 1수 기록 • 현재: <span id="status" class="coord">-</span></div>
+    <canvas id="cv" width="1400" height="900"></canvas>
+  </section>
+</main>
+
+<script>
+(() => {
+  // ---- State ----
+  const state = {
+    img: null,
+    imgW: 0, imgH: 0,
+    boardSize: 15,
+    originBottom: false,
+    sep: " ",
+    case: "lower",
+    // 보드 사각형 (이미지 좌표계, px)
+    rect: { l: 200, t: 150, r: 1200, b: 800 },
+    moves: [], // {c:1..N, r:1..N}
+  };
+
+  // ---- DOM ----
+  const file = document.getElementById('file');
+  const cv = document.getElementById('cv');
+  const ctx = cv.getContext('2d');
+  const boardSizeSel = document.getElementById('boardSize');
+  const originBottomChk = document.getElementById('originBottom');
+  const out = document.getElementById('out');
+  const sepSel = document.getElementById('sep');
+  const caseSel = document.getElementById('caseSel');
+  const statusEl = document.getElementById('status');
+  const btnCopy = document.getElementById('btnCopy');
+  const btnUndo = document.getElementById('btnUndo');
+  const btnClear = document.getElementById('btnClear');
+  const btnFit = document.getElementById('btnFit');
+  const btnSavePreset = document.getElementById('btnSavePreset');
+  const btnLoadPreset = document.getElementById('btnLoadPreset');
+  const btnExportPNG = document.getElementById('btnExportPNG');
+  const dl = document.getElementById('dl');
+
+  // ---- Utils ----
+  const clamp = (v,a,b)=>Math.max(a,Math.min(b,v));
+  const colToLetter = (c, upper=false) => {
+    const ch = String.fromCharCode('a'.charCodeAt(0) + (c-1));
+    return upper ? ch.toUpperCase() : ch;
+  };
+  const toText = () => {
+    const upper = (state.case === 'upper');
+    const sep = state.sep === "\\n" ? "\n" : state.sep;
+    return state.moves.map(m => `${colToLetter(m.c, upper)}${m.r}`).join(sep);
+  };
+  const fromPercentRect = (p) => ({
+    l: p.l*state.imgW, t: p.t*state.imgH, r: p.r*state.imgW, b: p.b*state.imgH
+  });
+  const toPercentRect = (r) => ({
+    l: r.l/state.imgW, t: r.t/state.imgH, r: r.r/state.imgW, b: r.b/state.imgH
+  });
+
+  // ---- Render ----
+  function draw() {
+    ctx.clearRect(0,0,cv.width,cv.height);
+    if (state.img) ctx.drawImage(state.img, 0, 0, state.imgW, state.imgH);
+
+    // Board rect and grid
+    const {l,t,r,b} = state.rect;
+    ctx.save();
+    // Border
+    ctx.strokeStyle = "#6aa6ff";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(l,t,r-l,b-t);
+
+    // Grid
+    const n = state.boardSize;
+    const dx = (r-l)/(n-1), dy = (b-t)/(n-1);
+    ctx.strokeStyle = "rgba(255,255,255,.6)";
+    ctx.lineWidth = 1;
+    for (let i=0;i<n;i++){
+      const x = l + i*dx, y = t + i*dy;
+      ctx.beginPath(); ctx.moveTo(x,t); ctx.lineTo(x,b); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(l,y); ctx.lineTo(r,y); ctx.stroke();
+    }
+
+    // Corner handles
+    const handles = [[l,t],[r,t],[l,b],[r,b]];
+    for (const [hx,hy] of handles){
+      ctx.fillStyle="#6aa6ff"; ctx.beginPath(); ctx.arc(hx,hy,8,0,Math.PI*2); ctx.fill();
+      ctx.strokeStyle="#173459"; ctx.lineWidth=2; ctx.stroke();
+    }
+
+    // Placed moves (order numbers)
+    ctx.font="14px system-ui,Segoe UI,Roboto";
+    ctx.textAlign="center"; ctx.textBaseline="middle";
+    let i=1;
+    for (const m of state.moves){
+      const x = l + (m.c-1)*dx;
+      const yTop = state.originBottom ? (n - m.r) + 1 : m.r;
+      const y = t + (yTop-1)*dy;
+      ctx.fillStyle="rgba(0,0,0,.4)";
+      ctx.beginPath(); ctx.arc(x,y,12,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle="#fff";
+      ctx.fillText(String(i++), x, y);
+    }
+
+    ctx.restore();
+    out.value = toText();
+    statusEl.textContent = `보드:${n}×${n}  rect=(${l|0},${t|0})–(${r|0},${b|0})  수=${state.moves.length}`;
+  }
+
+  // ---- Hit / drag handles ----
+  const HANDLE_R = 14;
+  function hitHandle(x,y){
+    const {l,t,r,b} = state.rect;
+    const pts = [[l,t,'lt'],[r,t,'rt'],[l,b,'lb'],[r,b,'rb']];
+    for (const [hx,hy,key] of pts){
+      const d2 = (hx-x)*(hx-x)+(hy-y)*(hy-y);
+      if (d2 <= HANDLE_R*HANDLE_R) return key;
+    }
+    return null;
+  }
+
+  // ---- Events: file load ----
+  file.addEventListener('change', e=>{
+    const f = e.target.files?.[0];
+    if (!f) return;
+    const img = new Image();
+    img.onload = () => {
+      state.img = img;
+      // set canvas size to image size (within bounds)
+      const maxW = 1600, maxH = 1200;
+      let w = img.width, h = img.height;
+      const k = Math.min(maxW/w, maxH/h, 1);
+      w = Math.round(w*k); h = Math.round(h*k);
+      cv.width = state.imgW = w;
+      cv.height = state.imgH = h;
+      draw();
+    };
+    // Create objectURL, then draw scaled on canvas via draw()
+    const fr = new FileReader();
+    fr.onload = () => {
+      img.src = fr.result;
+    };
+    fr.readAsDataURL(f);
+  });
+
+  // ---- Board size / origin / sep / case ----
+  boardSizeSel.addEventListener('change', e=>{
+    state.boardSize = parseInt(e.target.value,10)||15; draw();
+  });
+  originBottomChk.addEventListener('change', e=>{
+    state.originBottom = !!e.target.checked; draw();
+  });
+  sepSel.addEventListener('change', e=>{ state.sep = e.target.value; draw(); });
+  caseSel.addEventListener('change', e=>{ state.case = e.target.value; draw(); });
+
+  // ---- Fit rough (centered 80%) ----
+  btnFit.addEventListener('click', ()=>{
+    if (!state.img) return;
+    const marginW = state.imgW * 0.10;
+    const marginH = state.imgH * 0.10;
+    state.rect = { l: marginW, t: marginH, r: state.imgW - marginW, b: state.imgH - marginH };
+    draw();
+  });
+
+  // ---- Mouse interactions ----
+  let dragging = null;
+  cv.addEventListener('mousedown', e=>{
+    if (!state.img) return;
+    const rect = cv.getBoundingClientRect();
+    const x = (e.clientX - rect.left);
+    const y = (e.clientY - rect.top);
+    dragging = hitHandle(x,y);
+    if (!dragging){
+      // If inside board, register a move
+      const {l,t,r,b} = state.rect;
+      if (x>=l && x<=r && y>=t && y<=b){
+        const n = state.boardSize;
+        const dx = (r-l)/(n-1), dy = (b-t)/(n-1);
+        let ci = Math.round((x-l)/dx) + 1; ci = clamp(ci,1,n);
+        let rt = Math.round((y-t)/dy) + 1; rt = clamp(rt,1,n);
+        const row = state.originBottom ? (n-rt+1) : rt;
+        state.moves.push({ c: ci, r: row });
+        draw();
+      }
+    }
+  });
+  cv.addEventListener('mousemove', e=>{
+    if (!state.img) return;
+    if (!dragging) return;
+    const rect = cv.getBoundingClientRect();
+    let x = (e.clientX - rect.left), y = (e.clientY - rect.top);
+    // keep within canvas
+    x = clamp(x, 0, state.imgW); y = clamp(y, 0, state.imgH);
+    const R = state.rect;
+    if (dragging==='lt'){ R.l = Math.min(x, R.r-10); R.t = Math.min(y, R.b-10); }
+    if (dragging==='rt'){ R.r = Math.max(x, R.l+10); R.t = Math.min(y, R.b-10); }
+    if (dragging==='lb'){ R.l = Math.min(x, R.r-10); R.b = Math.max(y, R.t+10); }
+    if (dragging==='rb'){ R.r = Math.max(x, R.l+10); R.b = Math.max(y, R.t+10); }
+    draw();
+  });
+  window.addEventListener('mouseup', ()=> dragging=null);
+
+  // ---- Copy / Undo / Clear ----
+  btnCopy.addEventListener('click', async ()=>{
+    try{
+      await navigator.clipboard.writeText(out.value);
+      btnCopy.textContent = '복사됨!';
+      setTimeout(()=>btnCopy.textContent='복사', 900);
+    }catch(e){ alert('복사 실패: ' + e); }
+  });
+  btnUndo.addEventListener('click', ()=>{
+    state.moves.pop(); draw();
+  });
+  btnClear.addEventListener('click', ()=>{
+    if (!confirm('모든 기록을 지울까요?')) return;
+    state.moves = []; draw();
+  });
+
+  // ---- Preset save/load (localStorage) ----
+  const LSK = 'gomoku_recorder_preset_v1';
+  btnSavePreset.addEventListener('click', ()=>{
+    if (!state.img) return alert('이미지를 먼저 불러오세요.');
+    const obj = {
+      boardSize: state.boardSize,
+      originBottom: state.originBottom,
+      sep: state.sep,
+      case: state.case,
+      rectPercent: toPercentRect(state.rect)
+    };
+    localStorage.setItem(LSK, JSON.stringify(obj));
+    alert('현재 보정/설정을 저장했습니다.');
+  });
+  btnLoadPreset.addEventListener('click', ()=>{
+    const raw = localStorage.getItem(LSK);
+    if (!raw) return alert('저장된 프리셋이 없습니다.');
+    try{
+      const obj = JSON.parse(raw);
+      state.boardSize = obj.boardSize ?? 15;
+      state.originBottom = !!obj.originBottom;
+      state.sep = obj.sep ?? " ";
+      state.case = obj.case ?? "lower";
+      if (state.img && obj.rectPercent){
+        state.rect = fromPercentRect(obj.rectPercent);
+      }
+      // reflect UI
+      boardSizeSel.value = String(state.boardSize);
+      originBottomChk.checked = state.originBottom;
+      sepSel.value = state.sep;
+      caseSel.value = state.case;
+      draw();
+      alert('프리셋을 불러왔습니다.');
+    }catch(e){ alert('프리셋 파싱 실패: '+e); }
+  });
+
+  // ---- Export PNG with overlay ----
+  btnExportPNG.addEventListener('click', ()=>{
+    if (!state.img) return alert('이미지를 먼저 불러오세요.');
+    cv.toBlob(blob=>{
+      const url = URL.createObjectURL(blob);
+      dl.href = url; dl.download = 'gomoku_overlay.png'; dl.click();
+      setTimeout(()=>URL.revokeObjectURL(url), 2000);
+    });
+  });
+
+  // ---- Boot defaults ----
+  draw(); // empty canvas
+})();
+</script>
+</body>
+</html>
